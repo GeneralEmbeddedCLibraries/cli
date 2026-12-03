@@ -95,6 +95,8 @@ char * cli_util_get_tx_buf(void)
 /*!
 * @brief    Convert parameter any value type to float
 *
+* @note     String and byte array parameters give 0.
+*
 * @param[in]    par         - Parameter
 * @return       f32_par_val - Floating representation of parameter value
 */
@@ -156,6 +158,11 @@ float32_t cli_util_par_val_to_float(const par_num_t par_num)
 
         case ePAR_TYPE_F32:
             (void) par_get( par_num, (float32_t*) &f32_par_val );
+            break;
+
+        // Not a number, stays 0
+        case ePAR_TYPE_STR:
+        case ePAR_TYPE_BARRAY:
             break;
 
         case ePAR_TYPE_NUM_OF:

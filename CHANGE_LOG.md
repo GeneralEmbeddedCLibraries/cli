@@ -5,6 +5,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project/module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## Unreleased
+
+### Added
+ - String and byte array parameters (Device Parameters *ePAR_TYPE_STR*, *ePAR_TYPE_BARRAY*):
+    + *par_info*: value and default as text, string in double quotes with a '"' doubled (CSV), byte array as upper case hex; min and max as length limits
+    + *par_get*: *OK,PAR_GET="text"* or *OK,PAR_GET=HEX*
+    + *par_set*: *par_set ID,"text"* or *par_set ID,HEX*, the value is the text after the first comma
+ - A par_info row with a long string or byte array needs a larger TX buffer: about 4 characters per byte of capacity plus 200 (*CLI_CFG_TX_BUF_SIZE*), and *par_set* about 2 per byte plus 20 (*CLI_CFG_RX_BUF_SIZE*)
+
+### Changed
+ - *watch_channel* refuses string and byte array parameters (only numbers are streamed)
+ - *cli_util_par_val_to_float()* returns 0 for string and byte array parameters
+
+---
 ## V3.1.1 - 29.01.2026
 
 ### Fixed

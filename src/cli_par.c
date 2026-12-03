@@ -42,11 +42,30 @@
 // Definitions
 ////////////////////////////////////////////////////////////////////////////////
 
+/**
+ *  Size of a string or byte array value as text, with its '\0'
+ *
+ *  String: in double quotes, every '"' doubled (CSV), so at most twice the
+ *  capacity plus the two quotes. Byte array: two hex digits per byte.
+ */
+#define CLI_PAR_VAL_TEXT_SIZE           (( 2U * PAR_CFG_STRING_BARRAY_MAX_SIZE ) + 3U )
+
 ////////////////////////////////////////////////////////////////////////////////
 // Function prototypes
 ////////////////////////////////////////////////////////////////////////////////
 static void         cli_par_print_info          (const par_cfg_t * const p_par_cfg, const uint32_t par_val);
 static void         cli_par_print_header        (void);
+static void         cli_par_print_set_status    (const par_status_t status);
+
+// String and byte array parameters
+static bool         cli_par_is_str_barray       (const par_num_t par_num);
+static void         cli_par_str_to_text         (const char * const p_str, char * const p_text);
+static void         cli_par_barray_to_text      (const uint8_t * const p_data, const size_t size, char * const p_text);
+static bool         cli_par_text_to_str         (const char * p_text, char * const p_str, const size_t size);
+static bool         cli_par_text_to_barray      (const char * p_text, uint8_t * const p_data, size_t * const p_size);
+static par_status_t cli_par_value_to_text       (const par_num_t par_num, char * const p_text);
+static void         cli_par_print_info_str_barray(const par_num_t par_num);
+static void         cli_par_set_str_barray      (const par_num_t par_num, const char * const p_text);
 
 // Device parameters CLI commands
 static void         cli_par_info                (const cli_cmd_t * p_cmd, const char * p_attr);
@@ -132,6 +151,18 @@ static cli_live_watch_t g_cli_live_watch =
     .par_list   = {0}
 };
 
+/**
+ *      Text buffers of a string or byte array parameter
+ *
+ *  "Value": value as response text. "Work": raw value copied out of the
+ *  parameter or parsed from a command, and the default as response text.
+ *
+ *  @note   Static, not on the stack: the CLI commands run only in the task
+ *          that calls cli_hndl().
+ */
+static char gs_cli_par_text_value[ CLI_PAR_VAL_TEXT_SIZE ] = { 0 };
+static char gs_cli_par_text_work[ CLI_PAR_VAL_TEXT_SIZE ]  = { 0 };
+
 ////////////////////////////////////////////////////////////////////////////////
 // Functions
 ////////////////////////////////////////////////////////////////////////////////
@@ -196,6 +227,428 @@ static void cli_par_print_header(void)
 
 ////////////////////////////////////////////////////////////////////////////////
 /*!
+* @brief        Print status of a parameter set (error or warning)
+*
+* @param[in]    status  - Status of the parameter set
+* @return       void
+*/
+////////////////////////////////////////////////////////////////////////////////
+static void cli_par_print_set_status(const par_status_t status)
+{
+    if      ( ePAR_ERROR_VALUE == status ) cli_printf( "ERR, Trying to set invalid parameter value!" );
+    else if ( ePAR_ERROR_MUTEX == status ) cli_printf( "ERR, Failed to obtain mutex!" );
+    else if ( ePAR_WAR_LIMITED == status ) cli_printf( "WAR, Parameter value limited to its min/max range!" );
+    else if ( ePAR_OK != status)           cli_printf( "%s, Parameter setting code: 0x%X", (status & ePAR_STATUS_ERROR_MASK) ? "ERR" : "WAR", (par_status_t)status);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/*!
+* @brief        Is parameter a string or a byte array
+*
+* @param[in]    par_num - Parameter enumeration number
+* @return       True for string and byte array parameters
+*/
+////////////////////////////////////////////////////////////////////////////////
+static bool cli_par_is_str_barray(const par_num_t par_num)
+{
+    const par_type_list_t type = par_get_type( par_num );
+
+    return (( ePAR_TYPE_STR == type ) || ( ePAR_TYPE_BARRAY == type ));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/*!
+* @brief        String value as response text
+*
+* @note         In double quotes, a '"' in the text doubled (CSV), so a comma
+*               in the text does not split the par_info columns.
+*
+* @param[in]    p_str   - Pointer to '\0' terminated text
+* @param[out]   p_text  - Response text, CLI_PAR_VAL_TEXT_SIZE bytes
+* @return       void
+*/
+////////////////////////////////////////////////////////////////////////////////
+static void cli_par_str_to_text(const char * const p_str, char * const p_text)
+{
+    uint32_t pos = 0U;
+
+    p_text[pos] = '"';
+    pos++;
+
+    // NOTE: Bounded by the capacity, a parameter text is never longer
+    for ( uint32_t i = 0U; ( i < PAR_CFG_STRING_BARRAY_MAX_SIZE ) && ( '\0' != p_str[i] ); i++ )
+    {
+        // Escape quote
+        if ( '"' == p_str[i] )
+        {
+            p_text[pos] = '"';
+            pos++;
+        }
+
+        p_text[pos] = p_str[i];
+        pos++;
+    }
+
+    p_text[pos] = '"';
+    pos++;
+    p_text[pos] = '\0';
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/*!
+* @brief        Byte array value as response text
+*
+* @note         Two upper case hex digits per byte, no separators. An empty
+*               array gives an empty text.
+*
+* @param[in]    p_data  - Pointer to data
+* @param[in]    size    - Number of data bytes
+* @param[out]   p_text  - Response text, CLI_PAR_VAL_TEXT_SIZE bytes
+* @return       void
+*/
+////////////////////////////////////////////////////////////////////////////////
+static void cli_par_barray_to_text(const uint8_t * const p_data, const size_t size, char * const p_text)
+{
+    static const char hex_digit[] = "0123456789ABCDEF";
+    uint32_t i = 0U;
+
+    // NOTE: Bounded by the capacity, a parameter array is never longer
+    for ( i = 0U; ( i < size ) && ( i < PAR_CFG_STRING_BARRAY_MAX_SIZE ); i++ )
+    {
+        p_text[( 2U * i )]      = hex_digit[( p_data[i] >> 4U ) & 0x0FU ];
+        p_text[( 2U * i ) + 1U] = hex_digit[ p_data[i] & 0x0FU ];
+    }
+
+    p_text[( 2U * i )] = '\0';
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/*!
+* @brief        Parse string value from command text
+*
+* @note         Expected format: "<text>", a '"' in the text doubled (CSV).
+*               Only spaces may follow the closing quote.
+*
+* @param[in]    p_text  - Command text after the parameter ID and comma
+* @param[out]   p_str   - Parsed '\0' terminated text
+* @param[in]    size    - Size of p_str buffer
+* @return       True if text is valid and fits the buffer
+*/
+////////////////////////////////////////////////////////////////////////////////
+static bool cli_par_text_to_str(const char * p_text, char * const p_str, const size_t size)
+{
+    bool    valid   = ( '"' == *p_text );
+    bool    closed  = false;
+    size_t  len     = 0U;
+
+    // Skip opening quote
+    p_text++;
+
+    while (( true == valid ) && ( false == closed ))
+    {
+        char ch = *p_text;
+
+        // No closing quote
+        if ( '\0' == ch )
+        {
+            valid = false;
+        }
+
+        // Quote: escaped ("") or closing
+        else if ( '"' == ch )
+        {
+            if ( '"' == p_text[1] )
+            {
+                p_text += 2;
+            }
+            else
+            {
+                closed = true;
+                p_text++;
+            }
+        }
+
+        // Any other character
+        else
+        {
+            p_text++;
+        }
+
+        // Store character, keep space for '\0'
+        if (( true == valid ) && ( false == closed ))
+        {
+            if ( len < ( size - 1U ))
+            {
+                p_str[len] = ch;
+                len++;
+            }
+            else
+            {
+                valid = false;
+            }
+        }
+    }
+
+    // Only spaces after the closing quote
+    while ( ' ' == *p_text )
+    {
+        p_text++;
+    }
+
+    if ( '\0' != *p_text )
+    {
+        valid = false;
+    }
+
+    p_str[len] = '\0';
+
+    return valid;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/*!
+* @brief        Parse byte array value from command text
+*
+* @note         Expected format: hex digits, two per byte, either case, no
+*               separators. Empty text is an empty array. Only spaces may
+*               follow.
+*
+* @param[in]    p_text  - Command text after the parameter ID and comma
+* @param[out]   p_data  - Parsed data
+* @param[in,out] p_size - In: size of p_data buffer, out: number of data bytes
+* @return       True if text is valid and fits the buffer
+*/
+////////////////////////////////////////////////////////////////////////////////
+static bool cli_par_text_to_barray(const char * p_text, uint8_t * const p_data, size_t * const p_size)
+{
+    bool    valid   = true;
+    size_t  len     = 0U;
+
+    while (( true == valid ) && ( '\0' != *p_text ) && ( ' ' != *p_text ))
+    {
+        uint8_t byte = 0U;
+
+        // Two hex digits per byte
+        for ( uint8_t i = 0U; ( i < 2U ) && ( true == valid ); i++ )
+        {
+            const char ch = p_text[i];
+
+            byte = (uint8_t)( byte << 4U );
+
+            if      (( ch >= '0' ) && ( ch <= '9' )) byte |= (uint8_t)( ch - '0' );
+            else if (( ch >= 'A' ) && ( ch <= 'F' )) byte |= (uint8_t)( ch - 'A' + 10 );
+            else if (( ch >= 'a' ) && ( ch <= 'f' )) byte |= (uint8_t)( ch - 'a' + 10 );
+            else                                     valid = false;
+        }
+
+        // Store byte
+        if ( true == valid )
+        {
+            if ( len < *p_size )
+            {
+                p_data[len] = byte;
+                len++;
+                p_text += 2;
+            }
+            else
+            {
+                valid = false;
+            }
+        }
+    }
+
+    // Only spaces after the data
+    while ( ' ' == *p_text )
+    {
+        p_text++;
+    }
+
+    if ( '\0' != *p_text )
+    {
+        valid = false;
+    }
+
+    *p_size = len;
+
+    return valid;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/*!
+* @brief        String or byte array parameter value as response text
+*
+* @note         Copies the value under the parameter mutex into the work
+*               buffer (the parameter may be set by another task). On error
+*               the text is an empty value.
+*
+* @param[in]    par_num - Parameter enumeration number
+* @param[out]   p_text  - Response text, not the work buffer
+* @return       status  - Status of the parameter copy
+*/
+////////////////////////////////////////////////////////////////////////////////
+static par_status_t cli_par_value_to_text(const par_num_t par_num, char * const p_text)
+{
+    par_status_t    status  = ePAR_OK;
+    size_t          size    = sizeof( gs_cli_par_text_work );
+
+    if ( ePAR_TYPE_STR == par_get_type( par_num ))
+    {
+        status = par_get_string_copy( par_num, gs_cli_par_text_work, size );
+
+        if ( ePAR_OK != status )
+        {
+            gs_cli_par_text_work[0] = '\0';
+        }
+
+        cli_par_str_to_text( gs_cli_par_text_work, p_text );
+    }
+    else
+    {
+        status = par_get_barray_copy( par_num, (uint8_t*) gs_cli_par_text_work, &size );
+
+        if ( ePAR_OK != status )
+        {
+            size = 0U;
+        }
+
+        cli_par_barray_to_text((const uint8_t*) gs_cli_par_text_work, size, p_text );
+    }
+
+    return status;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/*!
+* @brief        Print string or byte array parameter information
+*
+* @note     Same columns as cli_par_print_info():
+*
+*           >>>ID,Name,Value,Default,Min,Max,Unit,Type,Access,Persistance,Description
+*
+*           Value and default as text (string in quotes, byte array in hex),
+*           min and max as length limits.
+*
+* @param[in]    par_num - Parameter enumeration number
+* @return       void
+*/
+////////////////////////////////////////////////////////////////////////////////
+static void cli_par_print_info_str_barray(const par_num_t par_num)
+{
+    const par_cfg_t * const p_par_cfg = par_get_config( par_num );
+    char * unit_str = "";
+    char * desc_str = "";
+
+    // Unit defined -> replace empty string
+    if ( NULL != p_par_cfg->unit )
+    {
+       unit_str = (char*) p_par_cfg->unit;
+    }
+
+    // Description defined -> replace empty string
+    if ( NULL != p_par_cfg->desc )
+    {
+       desc_str = (char*) p_par_cfg->desc;
+    }
+
+    // Value as text
+    (void) cli_par_value_to_text( par_num, gs_cli_par_text_value );
+
+    // Default as text, work buffer is free again
+    if ( ePAR_TYPE_STR == p_par_cfg->type )
+    {
+        cli_par_str_to_text( p_par_cfg->def.str, gs_cli_par_text_work );
+    }
+    else
+    {
+        // Default is len|data
+        cli_par_barray_to_text( &( p_par_cfg->def.barray[1] ), p_par_cfg->def.barray[0], gs_cli_par_text_work );
+    }
+
+    // Par info response
+    cli_printf( "%u,%s,%s,%s,%u,%u,%s,%d,%d,%d,%s",
+            (unsigned int) p_par_cfg->id,
+            p_par_cfg->name,
+            gs_cli_par_text_value,
+            gs_cli_par_text_work,
+            (unsigned int) p_par_cfg->min.u32,
+            (unsigned int) p_par_cfg->max.u32,
+            unit_str,
+            p_par_cfg->type,
+            p_par_cfg->access,
+            p_par_cfg->persistant,
+            desc_str );
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/*!
+* @brief        Set string or byte array parameter
+*
+* @note         Command format: >>>par_set [ID,"text"] or [ID,HEX]
+*
+*               Response: OK,PAR_SET="text" / OK,PAR_SET=HEX with the value
+*               as set, or the same errors as a numeric parameter.
+*
+* @param[in]    par_num - Parameter enumeration number
+* @param[in]    p_text  - Command text after the parameter ID and comma
+* @return       void
+*/
+////////////////////////////////////////////////////////////////////////////////
+static void cli_par_set_str_barray(const par_num_t par_num, const char * const p_text)
+{
+    par_status_t    status  = ePAR_OK;
+    size_t          size    = sizeof( gs_cli_par_text_work );
+
+    // Check if parameter writable
+    if ( ePAR_ACCESS_RW != par_get_access( par_num ))
+    {
+        cli_printf( "ERR, Parameter is read only!" );
+    }
+
+    // String: parse into the work buffer and set
+    else if ( ePAR_TYPE_STR == par_get_type( par_num ))
+    {
+        if ( true == cli_par_text_to_str( p_text, gs_cli_par_text_work, size ))
+        {
+            status = par_set_string( par_num, gs_cli_par_text_work );
+
+            if ( ePAR_OK == status )
+            {
+                cli_par_str_to_text( gs_cli_par_text_work, gs_cli_par_text_value );
+                cli_printf( "OK,PAR_SET=%s", gs_cli_par_text_value );
+            }
+
+            cli_par_print_set_status( status );
+        }
+        else
+        {
+            cli_printf( "ERR, Wrong command!" );
+        }
+    }
+
+    // Byte array: parse into the work buffer and set
+    else
+    {
+        if ( true == cli_par_text_to_barray( p_text, (uint8_t*) gs_cli_par_text_work, &size ))
+        {
+            status = par_set_barray( par_num, (const uint8_t*) gs_cli_par_text_work, size );
+
+            if ( ePAR_OK == status )
+            {
+                cli_par_barray_to_text((const uint8_t*) gs_cli_par_text_work, size, gs_cli_par_text_value );
+                cli_printf( "OK,PAR_SET=%s", gs_cli_par_text_value );
+            }
+
+            cli_par_print_set_status( status );
+        }
+        else
+        {
+            cli_printf( "ERR, Wrong command!" );
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/*!
 * @brief        Print parameter details
 *
 * @note         Command format: >>>par_print
@@ -222,14 +675,22 @@ static void cli_par_info(const cli_cmd_t * p_cmd, const char * p_attr)
             // Get parameter configuration
             const par_cfg_t * const par_cfg = par_get_config( par_num );
 
-            // Get current parameter value
-            par_get( par_num, &par_val );
-
             // Print group name
             cli_par_group_print( par_num );
 
-            // Print parameter info
-            cli_par_print_info( par_cfg, par_val );
+            // String or byte array: value as text
+            if ( true == cli_par_is_str_barray( par_num ))
+            {
+                cli_par_print_info_str_barray( par_num );
+            }
+            else
+            {
+                // Get current parameter value
+                par_get( par_num, &par_val );
+
+                // Print parameter info
+                cli_par_print_info( par_cfg, par_val );
+            }
         }
 
         // Table termination string
@@ -268,8 +729,20 @@ static void cli_par_set(const cli_cmd_t * p_cmd, const char * p_attr)
 
     if ( NULL != p_attr )
     {
+        // Value is the text after the first comma
+        const char * const p_val_text = strchr( p_attr, ',' );
+
+        // String or byte array parameter -> value as text
+        if  (   ( 1U == sscanf( p_attr, "%hu", &par_id ))
+            &&  ( NULL != p_val_text )
+            &&  ( ePAR_OK == par_get_num_by_id( par_id, &par_num ))
+            &&  ( true == cli_par_is_str_barray( par_num )))
+        {
+            cli_par_set_str_barray( par_num, &p_val_text[1] );
+        }
+
         // Check input command
-        if ( 2U == sscanf((const char*) p_attr, "%hu,%f", &par_id, &par_data.f32 ))
+        else if ( 2U == sscanf((const char*) p_attr, "%hu,%f", &par_id, &par_data.f32 ))
         {
             // Check if parameter exist
             if ( ePAR_OK == par_get_num_by_id( par_id, &par_num ))
@@ -328,10 +801,7 @@ static void cli_par_set(const cli_cmd_t * p_cmd, const char * p_attr)
                         break;
                     }
 
-                    if      ( ePAR_ERROR_VALUE == status ) cli_printf( "ERR, Trying to set invalid parameter value!" );
-                    else if ( ePAR_ERROR_MUTEX == status ) cli_printf( "ERR, Failed to obtain mutex!" );
-                    else if ( ePAR_WAR_LIMITED == status ) cli_printf( "WAR, Parameter value limited to its min/max range!" );
-                    else if ( ePAR_OK != status)           cli_printf( "%s, Parameter setting code: 0x%X", (status & ePAR_STATUS_ERROR_MASK) ? "ERR" : "WAR", (par_status_t)status);
+                    cli_par_print_set_status( status );
                 }
                 else
                 {
@@ -423,6 +893,13 @@ static void cli_par_get(const cli_cmd_t * p_cmd, const char * p_attr)
                     case ePAR_TYPE_F32:
                         status = par_get( par_num, (float32_t*) &par_data.f32 );
                         cli_printf(  "OK,PAR_GET=%g", par_data.f32 );
+                    break;
+
+                    // String in quotes, byte array in hex
+                    case ePAR_TYPE_STR:
+                    case ePAR_TYPE_BARRAY:
+                        status = cli_par_value_to_text( par_num, gs_cli_par_text_value );
+                        if ( ePAR_OK == status ) cli_printf( "OK,PAR_GET=%s", gs_cli_par_text_value );
                     break;
 
                     case ePAR_TYPE_NUM_OF:
@@ -740,7 +1217,9 @@ static void cli_watch_channel(const cli_cmd_t * p_cmd, const char * p_attr)
                 &&  ( 1U == sscanf( p_attr, "%hu%n", &par_id, (int*) &ch_cnt )))
         {
             // Get parameter ID by number
-            if ( ePAR_OK == par_get_num_by_id( par_id, &par_num ))
+            // NOTE: Only numbers can be streamed, not strings and byte arrays
+            if  (   ( ePAR_OK == par_get_num_by_id( par_id, &par_num ))
+                &&  ( false == cli_par_is_str_barray( par_num )))
             {
                 // Add new parameter to streaming list
                 g_cli_live_watch.par_list[ g_cli_live_watch.num_of ] = par_num;
@@ -765,7 +1244,7 @@ static void cli_watch_channel(const cli_cmd_t * p_cmd, const char * p_attr)
                 // Raise invalid parameter flag
                 invalid_par = true;
 
-                cli_printf( "ERR, Wrong parameter ID! ID: %d does not exsist!", par_id );
+                cli_printf( "ERR, Wrong parameter ID! ID: %d does not exsist or is not a number!", par_id );
 
                 // Exit reading command
                 break;
