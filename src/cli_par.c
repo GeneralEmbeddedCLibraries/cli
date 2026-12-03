@@ -493,7 +493,7 @@ static par_status_t cli_par_value_to_text(const par_num_t par_num, char * const 
 
     if ( ePAR_TYPE_STR == par_get_type( par_num ))
     {
-        status = par_get_string_copy( par_num, gs_cli_par_text_work, size );
+        status = par_get_string( par_num, gs_cli_par_text_work, size );
 
         if ( ePAR_OK != status )
         {
@@ -504,7 +504,7 @@ static par_status_t cli_par_value_to_text(const par_num_t par_num, char * const 
     }
     else
     {
-        status = par_get_barray_copy( par_num, (uint8_t*) gs_cli_par_text_work, &size );
+        status = par_get_barray( par_num, (uint8_t*) gs_cli_par_text_work, &size );
 
         if ( ePAR_OK != status )
         {
